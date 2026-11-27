@@ -26,14 +26,14 @@
     "zip:firefox": "wxt zip -b firefox --mv3",
     "zip:opera": "wxt zip -b opera",
     "zip:all": "bunx concurrently \"bun run zip\" \"bun run zip:firefox\" \"bun run zip:opera\" --names \"Chrome ,Firefox,Opera  \"",
-    "crx": "bun run zip && tsx scripts/pack-crx.ts",
-    "lint": "tsx scripts/lint/lint.ts",
-    "lint:fix": "tsx scripts/lint/oxlint.ts --fix && bun run stylelint",
+    "crx": "bun run zip && bun run devtool crx",
+    "lint": "bun run devtool lint",
+    "lint:fix": "bun run devtool oxlint --fix && bun run stylelint",
     "stylelint": "stylelint \"src/**/*.css\" --fix --allow-empty-input",
     "typecheck": "tsrs --noEmit",
     "fallow": "fallow audit --base HEAD",
     "postinstall": "wxt prepare",
-    "lint:oxlint": "tsx scripts/lint/oxlint.ts",
+    "lint:oxlint": "bun run devtool oxlint",
     "lint:stylelint": "stylelint \"src/**/*.css\" --allow-empty-input",
     "lint:rust": "avi12-lint --only=rust",
     "prepare": "simple-git-hooks",
@@ -45,7 +45,6 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.5",
-    "crx3": "2.0.0",
     "fallow": "2.103.0",
     "fflate": "^0.8.3",
     "lint-config": "github:avi12/lint-config#v0.13.2",
@@ -54,7 +53,6 @@
     "postcss": "^8.5.30",
     "stylelint": "^17.14.0",
     "stylelint-config-ccb": "^3.32.0",
-    "tsx": "^4.23.15",
     "typescript": "6.0.3",
     "vite": "^8.3.2",
     "wxt": "^0.21.4",
@@ -72,6 +70,10 @@
     "zod@4.6.7": "patches/zod.patch"
   },
   "simple-git-hooks": {
-    "pre-commit": "bun run lint-staged"
+    "pre-commit": "bun run lint-staged && bun run fallow"
+  },
+  "lint-staged": {
+    "*.{ts,js,mjs}": "bun run lint:oxlint --fix --no-error-on-unmatched-pattern",
+    "*.css": "stylelint --fix"
   }
 }

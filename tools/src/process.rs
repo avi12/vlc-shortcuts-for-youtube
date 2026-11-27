@@ -2,6 +2,7 @@
 //! failures carry the command line and the captured stderr.
 
 use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use thiserror::Error;
@@ -36,6 +37,8 @@ pub(crate) enum ProcessError {
 pub(crate) struct Invocation {
     program: OsString,
     args: Vec<OsString>,
+    variables: Vec<(OsString, OsString)>,
+    current_directory: Option<PathBuf>,
 }
 
 impl Invocation {
@@ -44,7 +47,22 @@ impl Invocation {
         Self {
             program: program.into(),
             args: Vec::new(),
+            variables: Vec::new(),
+            current_directory: None,
         }
+    }
+
+    /// Sets one more environment variable.
+    pub(crate) fn env(mut self, variable: &str, value: impl AsRef<OsStr>) -> Self {
+        self.variables
+            .push((variable.into(), value.as_ref().to_owned()));
+        self
+    }
+
+    /// Runs in `directory` instead of this process's own.
+    pub(crate) fn current_directory(mut self, directory: &Path) -> Self {
+        self.current_directory = Some(directory.to_path_buf());
+        self
     }
 
     /// Appends several arguments.
@@ -69,6 +87,10 @@ impl Invocation {
     fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         command.args(&self.args);
+        command.envs(self.variables.iter().map(|(name, value)| (name, value)));
+        if let Some(directory) = &self.current_directory {
+            command.current_dir(directory);
+        }
         command
     }
 
@@ -77,6 +99,31 @@ impl Invocation {
             command_line: self.command_line(),
             source,
         }
+    }
+
+    /// Runs with this process's streams; returns the exit code.
+    pub(crate) async fn run_inherited(&self) -> Result<Option<i32>, ProcessError> {
+        let status = self
+            .command()
+            .status()
+            .await
+            .map_err(|source| self.spawn_error(source))?;
+        Ok(status.code())
+    }
+
+    /// Runs to completion, whatever the exit; returns whether it succeeded and everything it printed.
+    pub(crate) async fn capture_all(&self) -> Result<(bool, String), ProcessError> {
+        let output = self
+            .command()
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .map_err(|source| self.spawn_error(source))?;
+        let printed = [output.stdout, output.stderr].concat();
+        Ok((
+            output.status.success(),
+            String::from_utf8_lossy(&printed).into_owned(),
+        ))
     }
 
     /// Runs to completion capturing stdout and stderr; a non-zero exit carries the stderr.

@@ -48,8 +48,6 @@
   "overrides": [
     {
       "files": [
-        "./scripts/**/*.ts",
-        "./tools/assets/*.mjs",
         "**/*.config.ts",
         "**/*.config.js",
         "**/*.config.mjs"
@@ -63,8 +61,7 @@
     },
     {
       "files": [
-        "src/entrypoints/*.ts",
-        "scripts/*.d.ts"
+        "src/entrypoints/*.ts"
       ],
       "rules": {
         "no-restricted-exports": "off"

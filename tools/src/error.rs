@@ -26,6 +26,9 @@ pub(crate) enum Error {
     /// The browser could not be found, started or reached.
     #[error("browser: {0}")]
     Browser(String),
+    /// A check failed.
+    #[error("lint: {0}")]
+    Lint(String),
     /// The tracing subscriber could not be installed.
     #[error("logging: {0}")]
     Logging(String),
