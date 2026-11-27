@@ -5,7 +5,9 @@
 mod connection;
 mod packet;
 
+use std::future::{ready, Future};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 use tokio::time::timeout;
@@ -14,7 +16,7 @@ use self::connection::Connection;
 pub use self::packet::{encode_packet, PacketDecoder};
 use crate::driver::{BrowserDriver, PAGE_REFRESH_TIMEOUT};
 use crate::error::{Error, Result};
-use crate::refresh::PageRefresh;
+use crate::refresh::{PageRefresh, Script};
 use crate::types::Port;
 
 const ROOT_ACTOR: &str = "root";
@@ -41,25 +43,41 @@ fn field<'packet>(packet: &'packet Value, key: &str) -> Option<&'packet str> {
     packet.get(key).and_then(Value::as_str)
 }
 
-/// A tab's web console evaluates in the page's own context regardless of the page's CSP. Each
-/// evaluation replies at once with an id, and later with its result as an event.
-async fn refresh_tab(connection: &mut Connection, tab: &str, expressions: &[String]) -> Result<()> {
+/// The packet carrying the result of `expression`: each evaluation replies at once with an id, and
+/// later with its result as an event.
+async fn evaluate(connection: &mut Connection, console: &str, expression: &str) -> Result<Value> {
+    let evaluation = json!({ "to": console, "type": "evaluateJSAsync", "text": expression });
+    let reply = connection.request(evaluation).await?;
+    let result_id = text_at(&reply, "/resultID")?;
+    connection
+        .wait_for(|packet| {
+            field(packet, "type") == Some(EVALUATION_RESULT_TYPE)
+                && field(packet, "resultID") == Some(result_id.as_str())
+        })
+        .await
+}
+
+/// A tab's web console evaluates in the page's own context regardless of the page's CSP. Tells
+/// whether the tab lacked the scripts and was handed them.
+async fn refresh_tab(
+    connection: &mut Connection,
+    tab: &str,
+    refresh: &PageRefresh,
+) -> Result<bool> {
     let target = connection
         .request(json!({ "to": tab, "type": "getTarget" }))
         .await?;
     let console = text_at(&target, "/frame/consoleActor")?;
-    for expression in expressions {
-        let evaluation = json!({ "to": console, "type": "evaluateJSAsync", "text": expression });
-        let reply = connection.request(evaluation).await?;
-        let result_id = text_at(&reply, "/resultID")?;
-        connection
-            .wait_for(|packet| {
-                field(packet, "type") == Some(EVALUATION_RESULT_TYPE)
-                    && field(packet, "resultID") == Some(result_id.as_str())
-            })
-            .await?;
+    let stale = evaluate(connection, &console, &refresh.is_stale_expression()).await?;
+    if stale.get("result") != Some(&Value::Bool(true)) {
+        return Ok(false);
     }
-    Ok(())
+    evaluate(connection, &console, &refresh.style_expression).await?;
+    for script in &refresh.page_scripts {
+        evaluate(connection, &console, &script.source).await?;
+    }
+    evaluate(connection, &console, &refresh.mark_expression()).await?;
+    Ok(true)
 }
 
 impl RdpClient {
@@ -73,8 +91,28 @@ impl RdpClient {
 }
 
 impl BrowserDriver for RdpClient {
+    /// The web console reaches the page's own context alone.
+    fn is_extension_reachable(&self) -> bool {
+        false
+    }
+
+    /// A page that loads after a swap is found by polling instead.
+    fn is_load_intercepted(&self) -> bool {
+        false
+    }
+
+    fn intercept_loads(&self, _swapped: Option<Arc<PageRefresh>>) {}
+
+    fn swap_background(&self, _background: &Script) -> impl Future<Output = Result<bool>> + Send {
+        ready(Ok(false))
+    }
+
+    fn redraw_icon(&self) -> impl Future<Output = Result<bool>> + Send {
+        ready(Ok(false))
+    }
+
     /// Installing an installed temporary add-on again is how Firefox reloads it.
-    async fn reload_extension(&self) -> Result<()> {
+    async fn reload_extension(&self, _loaded: &PageRefresh) -> Result<()> {
         let mut connection = Connection::open(self.port).await?;
         let root = connection
             .request(json!({ "to": ROOT_ACTOR, "type": "getRoot" }))
@@ -103,9 +141,9 @@ impl BrowserDriver for RdpClient {
             .filter_map(|tab| field(tab, "actor"));
         let mut reached = 0;
         for tab in matching {
-            let refreshing = refresh_tab(&mut connection, tab, &refresh.expressions);
+            let refreshing = refresh_tab(&mut connection, tab, refresh);
             match timeout(PAGE_REFRESH_TIMEOUT, refreshing).await {
-                Ok(Ok(())) => reached += 1,
+                Ok(Ok(is_swapped)) => reached += usize::from(is_swapped),
                 Ok(Err(error)) => tracing::warn!("RDP refresh of a tab skipped: {error}"),
                 Err(_elapsed) => tracing::warn!("a tab stopped answering"),
             }

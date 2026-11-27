@@ -3,9 +3,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use dev_hot::driver::cdp::CdpClient;
+use dev_hot::driver::cdp::{CdpClient, ExtensionLoader};
 use dev_hot::driver::BrowserDriver;
-use dev_hot::refresh::PageRefresh;
+use dev_hot::refresh::{PageRefresh, Script};
 use dev_hot::types::Port;
 use dev_hot::Result;
 use futures_util::{SinkExt, StreamExt};
@@ -33,7 +33,12 @@ impl Fake {
 }
 
 fn client(port: u16) -> Result<CdpClient> {
-    Ok(CdpClient::new(Port::new(port)?, "Extension".to_owned()))
+    let (loader, _requests) = ExtensionLoader::channel();
+    Ok(CdpClient::new(
+        Port::new(port)?,
+        "Extension".to_owned(),
+        loader,
+    ))
 }
 
 fn target(port: u16, id: &str, kind: &str, url: &str) -> Value {
@@ -92,17 +97,26 @@ async fn serve_websocket(stream: TcpStream, calls: CallLog) {
                 "childFrames": [{ "frame": { "id": "ad", "url": "https://example.com/" } }],
             } }),
             "Runtime.enable" => {
-                for (id, frame, is_default) in
-                    [(1, "top", true), (2, "top", false), (3, "ad", true)]
-                {
+                for (id, frame, kind, name) in [
+                    (1, "top", "default", ""),
+                    (2, "top", "isolated", "Extension"),
+                    (3, "ad", "default", ""),
+                    (4, "top", "isolated", "Another"),
+                ] {
                     let event = json!({ "method": "Runtime.executionContextCreated", "params": {
-                        "context": { "id": id, "auxData": { "frameId": frame, "isDefault": is_default } },
+                        "context": { "id": id, "name": name, "auxData": {
+                            "frameId": frame, "isDefault": kind == "default", "type": kind,
+                        } },
                     } });
                     socket.send(Message::text(event.to_string())).await.unwrap();
                 }
                 json!({})
             }
-            _ => json!({ "result": { "type": "undefined" } }),
+            "Runtime.queryObjects" => json!({ "objects": { "type": "object", "objectId": "all" } }),
+            "DOMDebugger.getEventListeners" => json!({ "listeners": [] }),
+            "Runtime.releaseObjectGroup" => json!({}),
+            // Answers the staleness and link checks, and hands out a handle for the rest
+            _ => json!({ "result": { "type": "boolean", "value": true, "objectId": "o" } }),
         };
         let reply = json!({ "id": command["id"], "result": result });
         socket.send(Message::text(reply.to_string())).await.unwrap();
@@ -157,20 +171,32 @@ async fn matching_pages_are_evaluated_into_their_own_matching_frames() -> Result
     let fake = start_fake(mixed_targets).await?;
     let refresh = PageRefresh {
         matches: vec!["https://www.youtube.com/*".to_owned()],
-        expressions: vec!["run()".to_owned()],
+        page_scripts: vec![Script {
+            file: "main.js".to_owned(),
+            source: "run()".to_owned(),
+        }],
+        isolated_scripts: vec![Script {
+            file: "bridge.js".to_owned(),
+            source: "bridge()".to_owned(),
+        }],
+        ..PageRefresh::default()
     };
     assert_eq!(fake.client.refresh_pages(&refresh).await?, 2);
-    assert_eq!(
-        fake.calls(),
-        [
-            "tab-a Page.getFrameTree",
-            "tab-a Runtime.enable",
-            "tab-a Runtime.evaluate 1",
-            "tab-b Page.getFrameTree",
-            "tab-b Runtime.enable",
-            "tab-b Runtime.evaluate 1",
-        ]
-    );
+    // Context 1: the staleness check, the styles, the page script and the mark. Context 2: the
+    // link check, the old copy shut down from its record (the fake keeps one), the relay reset, a
+    // new record, then the isolated script - no scan of the heap
+    let per_tab = |tab: &str| {
+        let mut calls = vec!["Page.getFrameTree", "Runtime.enable"];
+        calls.extend(["Runtime.evaluate 1"; 4]);
+        calls.extend(["Runtime.evaluate 2"; 5]);
+        calls
+            .into_iter()
+            .map(|call| format!("{tab} {call}"))
+            .collect::<Vec<_>>()
+    };
+    let mut expected = [per_tab("tab-a"), per_tab("tab-b")].concat();
+    expected.sort();
+    assert_eq!(fake.calls(), expected);
     Ok(())
 }
 

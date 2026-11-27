@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use dev_hot::driver::rdp::{encode_packet, PacketDecoder, RdpClient};
 use dev_hot::driver::BrowserDriver;
-use dev_hot::refresh::PageRefresh;
+use dev_hot::refresh::{PageRefresh, Script};
 use dev_hot::types::Port;
 use dev_hot::Result;
 use serde_json::{json, Value};
@@ -25,7 +25,7 @@ fn replies(request: &Value) -> Vec<Value> {
         "getTarget" => vec![json!({ "from": from, "frame": { "consoleActor": "console" } })],
         _ => vec![
             json!({ "from": from, "resultID": "r" }),
-            json!({ "from": from, "type": "evaluationResult", "resultID": "r" }),
+            json!({ "from": from, "type": "evaluationResult", "resultID": "r", "result": true }),
         ],
     }
 }
@@ -67,7 +67,7 @@ async fn start_fake() -> Result<(RdpClient, CallLog)> {
 #[tokio::test]
 async fn the_extension_is_installed_as_a_temporary_add_on() -> Result<()> {
     let (client, calls) = start_fake().await?;
-    client.reload_extension().await?;
+    client.reload_extension(&PageRefresh::default()).await?;
     assert_eq!(
         *calls.lock().unwrap(),
         ["root getRoot", "addons installTemporaryAddon"]
@@ -80,17 +80,20 @@ async fn only_matching_tabs_are_evaluated_into() -> Result<()> {
     let (client, calls) = start_fake().await?;
     let refresh = PageRefresh {
         matches: vec!["https://www.youtube.com/*".to_owned()],
-        expressions: vec!["one".to_owned(), "two".to_owned()],
+        page_scripts: ["one", "two"]
+            .map(|source| Script {
+                file: format!("{source}.js"),
+                source: source.to_owned(),
+            })
+            .into(),
+        ..PageRefresh::default()
     };
     assert_eq!(client.refresh_pages(&refresh).await?, 1);
+    // The staleness check, the styles, both scripts and the mark
+    let evaluations = ["console evaluateJSAsync"; 5];
     assert_eq!(
         *calls.lock().unwrap(),
-        [
-            "root listTabs",
-            "tab1 getTarget",
-            "console evaluateJSAsync",
-            "console evaluateJSAsync",
-        ]
+        [&["root listTabs", "tab1 getTarget"][..], &evaluations].concat()
     );
     Ok(())
 }

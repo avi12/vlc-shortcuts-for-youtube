@@ -15,24 +15,6 @@ const HEADER_END: &str = "\r\n\r\n";
 /// Header lines as they read once the head is lowercased.
 const CHUNKED_TRANSFER_HEADER: &str = "transfer-encoding: chunked";
 
-/// The request methods the debug port takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Verb {
-    /// Reads, and closes targets.
-    Get,
-    /// Opens a target.
-    Put,
-}
-
-impl Verb {
-    const fn text(self) -> &'static str {
-        match self {
-            Self::Get => "GET",
-            Self::Put => "PUT",
-        }
-    }
-}
-
 /// The HTTP statuses this client tells apart; any other one is a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -49,17 +31,16 @@ impl Status {
 
 /// The request line and headers. The `Host` must carry the port: Chrome builds the
 /// `webSocketDebuggerUrl` of every target from it, and a bare host yields a URL on port 80.
-fn head_of(verb: Verb, path: &str, port: Port) -> String {
+fn head_of(path: &str, port: Port) -> String {
     format!(
-        "{} {path} HTTP/1.1\r\nHost: {LOOPBACK}:{}\r\nConnection: close\r\n\r\n",
-        verb.text(),
+        "GET {path} HTTP/1.1\r\nHost: {LOOPBACK}:{}\r\nConnection: close\r\n\r\n",
         port.get()
     )
 }
 
 /// The body of a `200` answer from the debug port, bounded by one timeout for the whole exchange.
-pub(super) async fn request(port: Port, verb: Verb, path: &str) -> Result<String> {
-    let head = head_of(verb, path, port);
+pub(super) async fn get(port: Port, path: &str) -> Result<String> {
+    let head = head_of(path, port);
     let exchange = async {
         let mut stream = TcpStream::connect(loopback(port)).await?;
         stream.write_all(head.as_bytes()).await?;
@@ -110,7 +91,7 @@ mod tests {
     #[test]
     fn the_host_header_carries_the_port() {
         let port = Port::new(DEBUG_PORT).ok();
-        let request = port.map(|port| head_of(Verb::Get, "/json/list", port));
+        let request = port.map(|port| head_of("/json/list", port));
         assert!(request.is_some_and(|text| text.contains("Host: 127.0.0.1:9229\r\n")));
     }
 
