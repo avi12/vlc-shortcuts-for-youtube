@@ -1,31 +1,35 @@
-//! The development build: a warm WXT worker, replaced when the project around the source changes,
-//! and a byte-for-byte comparison of what it wrote.
+//! The development build, and which of its outputs differ byte for byte from the build before.
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use dev_hot::changes::scope::BuildScope;
 use dev_hot::orchestrator::{Build, Builder};
 use dev_hot::refresh::PageRefresh;
 use tokio::time::sleep;
 
 use crate::browser::Browser;
 use crate::error::{Error, Result};
-use crate::launcher::wxt_worker::WxtWorker;
+use crate::launcher::log::log_output;
+use crate::process::Invocation;
 
+const BUN_COMMAND: &str = "bun";
+const BUILD_ARGUMENTS: [&str; 4] = ["run", "wxt", "build", "--mv3"];
+const DEVELOPMENT_MODE: &str = "development";
+/// Read by `wxt.config.ts`: inline source maps, which the browser's debugger can always load.
+const INLINE_SOURCEMAPS_VARIABLE: &str = "WXT_INLINE_SOURCEMAPS";
 /// The browser holds the output files open, so a write can hit a transient Windows lock.
 const TRANSIENT_LOCK_MARKERS: [&str; 2] = ["EPERM", "EBUSY"];
 const MAX_BUILD_ATTEMPTS: u32 = 3;
 const BUILD_RETRY_DELAY: Duration = Duration::from_millis(300);
 
-type Snapshot = BTreeMap<PathBuf, Vec<u8>>;
+/// Each output file's bytes by its path in the build, written as the manifest names it.
+type Snapshot = BTreeMap<String, Vec<u8>>;
 
 pub(super) struct WxtBuilder {
     project_root: PathBuf,
     browser: Browser,
-    worker: Option<WxtWorker>,
 }
 
 fn is_retryable(error: &Error, attempt: u32) -> bool {
@@ -34,6 +38,11 @@ fn is_retryable(error: &Error, attempt: u32) -> bool {
         && TRANSIENT_LOCK_MARKERS
             .iter()
             .any(|marker| text.contains(marker))
+}
+
+fn manifest_path(path: &Path, directory: &Path) -> String {
+    let relative = path.strip_prefix(directory).unwrap_or(path);
+    relative.to_string_lossy().replace('\\', "/")
 }
 
 /// Every file under `directory` with its bytes: WXT rewrites each output on every build, often
@@ -54,10 +63,20 @@ fn snapshot(directory: &Path) -> Result<Snapshot> {
                 continue;
             }
             let bytes = std::fs::read(&path)?;
-            files.insert(path, bytes);
+            files.insert(manifest_path(&path, directory), bytes);
         }
     }
     Ok(files)
+}
+
+/// The files added, removed or rewritten with other bytes.
+fn changed_files(before: &Snapshot, after: &Snapshot) -> Vec<String> {
+    let removed = before.keys().filter(|file| !after.contains_key(*file));
+    let written = after
+        .iter()
+        .filter(|(file, bytes)| before.get(*file) != Some(*bytes))
+        .map(|(file, _bytes)| file);
+    removed.chain(written).cloned().collect()
 }
 
 impl WxtBuilder {
@@ -65,25 +84,28 @@ impl WxtBuilder {
         Self {
             project_root,
             browser,
-            worker: None,
         }
     }
 
-    async fn build_once(&mut self) -> Result<()> {
-        let warm = self
-            .worker
-            .take()
-            .and_then(|mut worker| worker.is_alive().then_some(worker));
-        let mut worker = match warm {
-            Some(worker) => worker,
-            None => WxtWorker::spawn(&self.project_root).await?,
-        };
-        let outcome = worker.build(&self.project_root, self.browser).await;
-        self.worker = Some(worker);
-        outcome
+    async fn build_once(&self) -> Result<()> {
+        let (is_built, output) = Invocation::new(BUN_COMMAND)
+            .args(BUILD_ARGUMENTS)
+            .args(["--browser", self.browser.slug()])
+            .args(["--mode", DEVELOPMENT_MODE])
+            .current_directory(&self.project_root)
+            .env(INLINE_SOURCEMAPS_VARIABLE, "1")
+            .capture_all()
+            .await?;
+        for line in output.lines() {
+            log_output(line.trim_end());
+        }
+        if is_built {
+            return Ok(());
+        }
+        Err(Error::Build(output.trim().to_owned()))
     }
 
-    pub(super) async fn build_with_lock_retry(&mut self) -> Result<()> {
+    pub(super) async fn build_with_lock_retry(&self) -> Result<()> {
         let mut attempt = 1;
         loop {
             match self.build_once().await {
@@ -94,23 +116,19 @@ impl WxtBuilder {
         }
     }
 
-    async fn compared_build(&mut self) -> Result<Build> {
+    async fn compared_build(&self) -> Result<Build> {
         let output = self.browser.output_directory(&self.project_root);
         let before = snapshot(&output)?;
         self.build_with_lock_retry().await?;
         Ok(Build {
-            is_changed: before != snapshot(&output)?,
+            changed_files: changed_files(&before, &snapshot(&output)?),
             refresh: PageRefresh::read(&output)?,
         })
     }
 }
 
 impl Builder for WxtBuilder {
-    async fn build(&mut self, scope: BuildScope) -> dev_hot::Result<Build> {
-        let is_fresh_worker_needed = scope > BuildScope::Source;
-        if is_fresh_worker_needed {
-            self.worker = None;
-        }
+    async fn build(&mut self) -> dev_hot::Result<Build> {
         self.compared_build()
             .await
             .map_err(|error| dev_hot::Error::Host {
@@ -124,7 +142,7 @@ mod tests {
     use crate::launcher::build::*;
 
     #[test]
-    fn a_snapshot_follows_the_bytes_not_the_rewrite() -> Result<()> {
+    fn changes_follow_the_bytes_not_the_rewrite() -> Result<()> {
         let root = std::env::temp_dir().join(format!("dev-snapshot-{}", std::process::id()));
         std::fs::create_dir_all(root.join("nested"))?;
         let file = root.join("nested").join("a.js");
@@ -135,8 +153,9 @@ mod tests {
         std::fs::write(&file, "2")?;
         let edited = snapshot(&root)?;
         std::fs::remove_dir_all(&root)?;
-        assert_eq!(first, rewritten);
-        assert_ne!(first, edited);
+        assert_eq!(changed_files(&first, &rewritten), Vec::<String>::new());
+        assert_eq!(changed_files(&first, &edited), ["nested/a.js"]);
+        assert_eq!(changed_files(&first, &Snapshot::new()), ["nested/a.js"]);
         Ok(())
     }
 }

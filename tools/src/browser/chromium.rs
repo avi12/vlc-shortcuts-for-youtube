@@ -1,24 +1,22 @@
-//! The installed Chrome or Opera on its dev profile, started through a Node launcher that loads the
-//! extension over the browser's debugging pipe, and driven over its debugging port.
+//! The installed Chrome or Opera on its dev profile, loaded with the extension over the browser's
+//! debugging pipe and driven over its debugging port.
+
+mod pipe;
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 use dev_hot::driver::cdp::CdpClient;
-use dev_hot::refresh::MANIFEST_FILE;
+use dev_hot::refresh::{PageRefresh, MANIFEST_FILE};
 use serde::Deserialize;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::time::timeout;
+use tokio::process::Child;
 
-use crate::browser::startup::{claim_port, STARTUP_TIMEOUT};
+use crate::browser::startup::claim_port;
 use crate::browser::{language_argument, Browser, Launch, START_URL};
 use crate::error::{Error, Result};
 use crate::launcher::log_event;
 use crate::profile::{self, Environment, CHROMIUM_PROFILE_NAME};
 
-const LAUNCHER_SOURCE: &str = include_str!("../../assets/chromium-launcher.mjs");
-const NODE_COMMAND: &str = "node";
 /// 9222 is often taken by the user's own debuggable browser.
 const CHROME_DEBUG_PORT: u16 = 9333;
 const OPERA_DEBUG_PORT: u16 = 9340;
@@ -33,12 +31,6 @@ const OPERA_LINUX_BINARY: &str = "opera";
 #[derive(Deserialize)]
 struct ManifestName {
     name: String,
-}
-
-/// The launcher's one line: whether the extension loaded.
-#[derive(Deserialize)]
-struct LoadReply {
-    error: Option<String>,
 }
 
 fn version_numbers(name: &str) -> Option<Vec<u64>> {
@@ -59,7 +51,7 @@ fn newest_version_directory(install: &Path) -> Option<PathBuf> {
         .map(|(_numbers, path)| path)
 }
 
-fn find_binary(browser: Browser, environment: &Environment) -> Result<PathBuf> {
+pub(crate) fn find_binary(browser: Browser, environment: &Environment) -> Result<PathBuf> {
     let is_opera = browser == Browser::Opera;
     let found = if cfg!(windows) {
         if is_opera {
@@ -87,19 +79,6 @@ fn find_binary(browser: Browser, environment: &Environment) -> Result<PathBuf> {
     found.ok_or_else(|| Error::Browser(format!("could not find {}", browser.name())))
 }
 
-async fn wait_until_loaded(child: &mut Child) -> Result<LoadReply> {
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| Error::Browser("the launcher has no stdout".to_owned()))?;
-    let mut lines = BufReader::new(stdout).lines();
-    let line = timeout(STARTUP_TIMEOUT, lines.next_line())
-        .await
-        .map_err(|_elapsed| Error::Browser("it never answered over its pipe".to_owned()))??
-        .ok_or_else(|| Error::Browser("it exited before loading the extension".to_owned()))?;
-    Ok(serde_json::from_str(&line)?)
-}
-
 pub(crate) async fn launch(launch: Launch<'_>) -> Result<(Child, CdpClient)> {
     let Launch {
         browser,
@@ -117,17 +96,15 @@ pub(crate) async fn launch(launch: Launch<'_>) -> Result<(Child, CdpClient)> {
         CHROME_DEBUG_PORT
     };
     let port = claim_port(preferred, "debug")?;
-    let mut command = Command::new(NODE_COMMAND);
+    let mut command = Command::new(find_binary(browser, environment)?);
     command
-        .args(["--input-type=module", "--eval", LAUNCHER_SOURCE, "--"])
-        .arg(find_binary(browser, environment)?)
-        .arg(extension_directory)
-        .arg(START_URL)
         .arg(format!("--user-data-dir={}", profile_directory.display()))
         .arg(format!("--profile-directory={CHROMIUM_PROFILE_NAME}"))
         .arg("--remote-debugging-address=127.0.0.1")
         .arg(format!("--remote-debugging-port={}", port.get()))
         .arg("--no-first-run")
+        // The dev browser is always muted
+        .arg("--mute-audio")
         .arg("--no-default-browser-check")
         .arg("--disable-blink-features=AutomationControlled")
         .args(language_argument(environment));
@@ -138,20 +115,32 @@ pub(crate) async fn launch(launch: Launch<'_>) -> Result<(Child, CdpClient)> {
             extension_directory.display()
         ));
     }
-    let mut child = command
+    command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()?;
-    if let Some(error) = wait_until_loaded(&mut child).await?.error {
-        if !is_opera {
-            return Err(Error::Browser(format!("loading the extension: {error}")));
-        }
-        log_event(&format!("Opera refused the pipe load: {error}"));
-    }
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let pipe::Launched {
+        process,
+        outcome,
+        loader,
+    } = pipe::launch(command, extension_directory, START_URL).await?;
     log_event(&format!("{} debug port {}", browser.name(), port.get()));
-    Ok((child, CdpClient::new(port, name)))
+    let client = CdpClient::new(port, name, loader);
+    match outcome {
+        Ok(extension_id) => Ok((
+            process,
+            client
+                .supervising_loads(&extension_id, PageRefresh::read(extension_directory)?)
+                .await?,
+        )),
+        Err(error) if is_opera => {
+            log_event(&format!(
+                "Opera refused the pipe load ({error}) - pages and the background that start after a swap run the loaded build"
+            ));
+            Ok((process, client))
+        }
+        Err(error) => Err(Error::Browser(format!("loading the extension: {error}"))),
+    }
 }
 
 #[cfg(test)]

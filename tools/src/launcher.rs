@@ -3,16 +3,16 @@
 
 mod build;
 mod log;
-mod wxt_worker;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::Args;
-use dev_hot::changes::scope::{ENV_FILES_MOST_SPECIFIC_FIRST, SOURCE_DIRECTORY};
 use dev_hot::changes::watcher::{self, ChangeBatch, WatchConfig};
+use dev_hot::changes::{ENV_FILES_MOST_SPECIFIC_FIRST, SOURCE_DIRECTORY};
 use dev_hot::driver::BrowserDriver;
 use dev_hot::orchestrator;
+use dev_hot::refresh::PageRefresh;
 use dev_hot::types::RelPath;
 use tokio::process::Child;
 use tokio::sync::mpsc;
@@ -77,6 +77,8 @@ fn watch_config(root: &Path) -> WatchConfig {
 struct Session {
     batches: mpsc::Receiver<ChangeBatch>,
     builder: WxtBuilder,
+    /// Identifies the manifest the browser loads the extension with.
+    manifest_stamp: u64,
     shutdown: CancellationToken,
 }
 
@@ -87,7 +89,13 @@ impl Session {
             "{} launched with the extension sideloaded - watching for changes",
             browser.name()
         ));
-        let rebuilds = orchestrator::run(self.batches, self.builder, driver, self.shutdown.clone());
+        let rebuilds = orchestrator::run(
+            self.batches,
+            self.builder,
+            driver,
+            self.manifest_stamp,
+            self.shutdown.clone(),
+        );
         tokio::select! {
             () = rebuilds => {}
             _ = process.wait() => log_event("The browser closed"),
@@ -114,7 +122,7 @@ pub(crate) async fn run(args: DevArgs) -> Result<()> {
     // Watching starts before the build, so a save made while the browser starts is not lost
     let shutdown = CancellationToken::new();
     let batches = watcher::spawn(watch_config(&project_root), shutdown.clone())?;
-    let mut builder = WxtBuilder::new(project_root.clone(), browser);
+    let builder = WxtBuilder::new(project_root.clone(), browser);
     builder.build_with_lock_retry().await?;
 
     let extension_directory = browser.output_directory(&project_root);
@@ -127,6 +135,7 @@ pub(crate) async fn run(args: DevArgs) -> Result<()> {
     let session = Session {
         batches,
         builder,
+        manifest_stamp: PageRefresh::read(&extension_directory)?.manifest_stamp,
         shutdown,
     };
     if browser == Browser::Firefox {

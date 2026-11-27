@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use dev_hot::driver::rdp::RdpClient;
 use dev_hot::driver::BrowserDriver;
-use dev_hot::refresh::MANIFEST_FILE;
+use dev_hot::refresh::{PageRefresh, MANIFEST_FILE};
 use serde::Deserialize;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, Instant};
@@ -63,7 +63,7 @@ fn find_firefox(environment: &Environment) -> Result<PathBuf> {
 async fn install_when_ready(driver: &RdpClient, process: &mut Child) -> Result<()> {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
-        let Err(error) = driver.reload_extension().await else {
+        let Err(error) = driver.reload_extension(&PageRefresh::default()).await else {
             return Ok(());
         };
         let is_out_of_time = Instant::now() >= deadline;

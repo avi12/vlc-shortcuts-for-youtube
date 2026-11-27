@@ -98,8 +98,10 @@ fn default_profile_path(ini: &str, data_directory: &Path) -> Option<PathBuf> {
 /// `user.js` is merged into the prefs at every startup.
 fn user_prefs(gecko_id: &str, uuid: &str) -> Result<String> {
     let uuids = serde_json::to_string(&BTreeMap::from([(gecko_id, uuid)]))?;
-    let prefs: [(&str, Value); 13] = [
+    let prefs: [(&str, Value); 14] = [
         ("extensions.webextensions.uuids", Value::String(uuids)),
+        // The dev browser is always muted; Firefox has no flag for it, so its volume scale is zero
+        ("media.volume_scale", json!("0.0")),
         // MV3 treats host permissions as optional; granting them lets the content scripts run
         ("extensions.originControls.grantByDefault", json!(true)),
         ("devtools.debugger.remote-enabled", json!(true)),
