@@ -9,7 +9,7 @@ use std::env;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use dev_hot::changes::scope::ENV_FILES_MOST_SPECIFIC_FIRST;
+use dev_hot::changes::ENV_FILES_MOST_SPECIFIC_FIRST;
 
 pub(crate) use self::chromium::CHROMIUM_PROFILE_NAME;
 pub(crate) use self::processes::stop_on_profile as stop_leftover_instances;

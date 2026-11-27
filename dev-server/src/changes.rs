@@ -1,4 +1,14 @@
-//! What changed on disk, and how much of the build it invalidates.
+//! What changed on disk.
 
-pub mod scope;
 pub mod watcher;
+
+/// The directory holding the extension's own source.
+pub const SOURCE_DIRECTORY: &str = "src";
+
+/// Dotenv files in WXT's development cascade; the first one naming a variable wins.
+pub const ENV_FILES_MOST_SPECIFIC_FIRST: [&str; 4] = [
+    ".env.development.local",
+    ".env.development",
+    ".env.local",
+    ".env",
+];
