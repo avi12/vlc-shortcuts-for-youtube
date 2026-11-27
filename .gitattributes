@@ -1,0 +1,2 @@
+# rustfmt wants Unix line endings, which a Windows checkout would otherwise rewrite
+*.rs text eol=lf
