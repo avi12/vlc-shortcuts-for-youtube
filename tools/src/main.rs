@@ -1,12 +1,7 @@
-//! Developer tooling of the extension.
+//! Developer tooling of the extension: the shared dev server (ext-dev-server) plus this project's
+//! checks.
 
-mod browser;
-mod crx;
-mod error;
-mod launcher;
 mod lint;
-mod process;
-mod profile;
 
 use clap::{Parser, Subcommand};
 
@@ -19,9 +14,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Builds the extension, sideloads it into an isolated browser and, on every save, reloads it
-    /// and refreshes the open `YouTube` pages in place.
-    Dev(launcher::DevArgs),
+    /// Builds the extension, sideloads it into an isolated browser and hot swaps every rebuild
+    /// into the open `YouTube` pages.
+    Dev(devtool::DevArgs),
     /// Runs every check side by side.
     Lint,
     /// Runs type-aware oxlint, passing the arguments on.
@@ -37,15 +32,15 @@ enum Command {
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
     let outcome = match Cli::parse().command {
-        Command::Dev(args) => Box::pin(launcher::run(args)).await,
+        Command::Dev(args) => Box::pin(devtool::run_dev(args)).await,
         Command::Lint => lint::run_all().await,
         Command::Oxlint { args } => lint::run_oxlint(args).await,
-        Command::Crx => crx::run().await,
+        Command::Crx => devtool::crx::run().await,
     };
     match outcome {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            launcher::log_event(&format!("Fatal: {error}"));
+            devtool::log_event(&format!("Fatal: {error}"));
             std::process::ExitCode::FAILURE
         }
     }

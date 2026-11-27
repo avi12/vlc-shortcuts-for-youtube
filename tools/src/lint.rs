@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use tokio::task::JoinSet;
 
-use crate::error::{Error, Result};
-use crate::process::Invocation;
+use devtool::process::Invocation;
+use devtool::{Error, Result};
 
 /// The package scripts `lint` runs, side by side.
 const STEPS: [&str; 5] = [
@@ -53,13 +53,13 @@ pub(crate) async fn run_all() -> Result<()> {
     let mut steps: JoinSet<Result<StepReport>> = STEPS.into_iter().map(report_step).collect();
     let mut failed = Vec::new();
     while let Some(joined) = steps.join_next().await {
-        let report = joined.map_err(|error| Error::Lint(error.to_string()))??;
+        let report = joined.map_err(|error| Error::Tool(error.to_string()))??;
         if !report.is_passing {
             failed.push(report.name);
         }
     }
     if !failed.is_empty() {
-        return Err(Error::Lint(format!("failed steps: {}", failed.join(", "))));
+        return Err(Error::Tool(format!("failed steps: {}", failed.join(", "))));
     }
     writeln!(std::io::stdout().lock(), "\nlint: every step passed")?;
     Ok(())
@@ -80,5 +80,5 @@ pub(crate) async fn run_oxlint(args: Vec<String>) -> Result<()> {
     if code == Some(0) {
         return Ok(());
     }
-    Err(Error::Lint("oxlint found problems".to_owned()))
+    Err(Error::Tool("oxlint found problems".to_owned()))
 }
