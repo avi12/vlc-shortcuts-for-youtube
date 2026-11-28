@@ -43,7 +43,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.5",
-    "ext-dev-server": "github:avi12/ext-dev-server#v0.1.0",
+    "ext-dev-server": "github:avi12/ext-dev-server#v0.2.0",
     "fallow": "2.103.0",
     "fflate": "^0.8.3",
     "lint-config": "github:avi12/lint-config#v0.13.2",
